@@ -1,21 +1,18 @@
-# Notes Ecosistema — pre-onboarding Play, non certificato
+# Notes Ecosistema — Google Play Release Kit v1
 
-Fonte: PDF Checklist burocratica App Factory 09/12/2026, sezioni 1–12. Sorgente `22892b336e4587dc2daa1e8df970b873e72e41d7`.
+PDF checklist App Factory, 09/12/2026. Sorgente `51bda13fe30996c80a3c3aa82566896d82509c55`. `flutter_app` è la release Flutter attiva; la CI in `.github/workflows/flutter-port-ci.yml` genera Android e sostituisce esplicitamente il package con **`it.notes.ecosystem.lymlyc`**, distinto dalle suffix QA. Non rigenerare un package diverso per Play; verificare signer e aggiornamento della linea Kotlin.
 
-**STATO: FLUTTER_NATIVE_PACKAGE_UNRESOLVED.** Flutter attivo in flutter_app/ 0.56.3+74, vecchia Kotlin congelata, android/ non verificato nella linea Flutter corrente. Nessun `release-kit/manifest.json` v1 viene inventato in assenza di applicationId Android certo; `STAGING.json` è distinto dal Release Kit ufficiale.
+## Obblighi specifici
+- [ ] Workspace privato: note/voice/photo/allegati, backup manuale, GitHub Private Repo Live Sync, token/account GitHub, conflitti, cifratura e cancellazione dei dati remoti.
+- [ ] Needle 3 20L modellino opzionale local AI: licenza SDK/pesi, input privati, download/telemetria e store listing senza promessa di cloud AI.
+- [ ] Notes Plus è attualmente UI entitlement ma la release rimane Free finché Billing non è davvero collegato (README): non dichiarare IAP abilitati né pubblicare test bypass.
+- [ ] Test mirati su mobile dei permessi media/camera/microfono, file SAF, backup/recovery, cancellazione e Cloud GitHub OAuth su account tester.
+- [ ] Manifest di release **generato**: verificare permessi e FGS effettivi con bundletool/aapt2 prima di Data Safety.
 
-## Verifiche specifiche
-- [ ] Contenuti note, allegati, aree condivise, backup, dati personali: individuare storage, cifratura, sync reale e cancellazione backend.
-- [ ] Needle AI locale e modelli scaricabili: verificare licenze binari/pesi, memoria, telemetria, permessi, criteri di contenuti privati e release exact-AAB.
-- [ ] Premium/plus, feature di cloud e collaborazione: verificare SDK e provider montati solo nella build scelta; non promuovere demo web/PR in store.
-- [ ] Stabilire package definitivo per Flutter; vecchia Kotlin non equivale alla release attuale.
+## Checklist standard
+- [ ] Publisher, merchant/trader/fiscalità, contatti; categoria/paesi/prezzo con titolare.
+- [ ] Privacy HTML HTTPS pubblica e in-app, Data Safety nel portale con SDK transitivi, retention/account deletion web e GDPR.
+- [ ] Conservare package, cert fingerprint, SHA AAB, targetSdk 36 quando dovuto, autorizzazioni e 16KB se librerie native.
+- [ ] Asset originali, licenze, screenshot del vero candidato, QA fisica e Google Play Internal Testing; eventuale closed test.
 
-## Standard obbligatorio per avanzare allo Store
-- [ ] Determinare package ID stabile, framework/build Android firmabile e versione/source SHA riproducibili.
-- [ ] Censire SDK/permessi del merged AAB, dati e cloud reali, account, Ads/UMP, Billing, FGS e casi privacy particolari.
-- [ ] Creare informativa privacy HTTPS specifica per quest'app con titolare reale e link nell'app; raccogliere Data Safety e uso dati verificato.
-- [ ] Definire trader/merchant/fisco, app gratuita/a pagamento e disponibilità; verifica account Play da proprietario.
-- [ ] Scheda locale, diritti su contenuti/immagini, assets, screenshot reali e collaudo Android/Play Internal Testing.
-- [ ] Solo dopo identità/pacchetto reali adottare manifest v1 con 14 gate tutti NON VERIFICATI, senza falso PASS.
-
-Nessun servizio Google Play, build firmata, policy legale, segreto o acquisto è stato attivato.
+**Nessun gate PASS e nessuna autorizzazione Play.** Flags preliminari: {"accounts":true,"ads":false,"in_app_purchases":false,"cloud_sync":true,"foreground_service":false,"sensitive_permissions":true}.
