@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "record_type": "PLAY_ENROLLMENT_STAGE",
+  "repository": "riccardopinato/Notes-Ecosistema",
+  "source_sha": "22892b336e4587dc2daa1e8df970b873e72e41d7",
+  "status": "FLUTTER_NATIVE_PACKAGE_UNRESOLVED",
+  "application_id": null,
+  "release_kit_version": null,
+  "release_authorized": false,
+  "store_certified": false,
+  "reason": "Flutter attivo in flutter_app/ 0.56.3+74, vecchia Kotlin congelata, android/ non verificato nella linea Flutter corrente",
+  "owner_required": [
+    "Choose stable Play package and release/monetization scope",
+    "Provide verified publisher/trader/contact/merchant/tax decisions",
+    "Authorize final submission only after evidence"
+  ]
+}
