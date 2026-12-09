@@ -1,0 +1,28 @@
+name: Factory Play staging guard
+on:
+  pull_request:
+    paths: ["release-kit/**", ".github/workflows/factory-play-staging.yml"]
+  push:
+    branches: [main]
+    paths: ["release-kit/**", ".github/workflows/factory-play-staging.yml"]
+permissions:
+  contents: read
+jobs:
+  verify-not-play-ready:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require unresolved package and no release authorization
+        run: |
+          python3 - <<'PY'
+          import json,re
+          with open('release-kit/STAGING.json',encoding='utf-8') as f: p=json.load(f)
+          assert p['schema_version']==1 and p['record_type']=='PLAY_ENROLLMENT_STAGE'
+          assert re.fullmatch(r'[0-9a-f]{40}',p['source_sha'])
+          assert p['application_id'] is None and p['release_kit_version'] is None
+          assert p['release_authorized'] is False and p['store_certified'] is False
+          assert p['status'] and p['reason'] and p['repository']
+          print('STAGING ONLY: no Android package or Play certification authorized')
+          PY
