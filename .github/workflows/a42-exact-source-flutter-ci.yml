@@ -1,0 +1,79 @@
+name: A4.2 pinned Notes Flutter source verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/a42-exact-source-flutter-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a42-notes-source-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-source-exact-sha:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      AUDITED_SOURCE_SHA: e14627db10199a40c9c15d50df84cb4f1277cace
+    defaults:
+      run:
+        working-directory: flutter_app
+    steps:
+      - name: Checkout the audited immutable source (not a synthetic PR merge ref)
+        uses: actions/checkout@v4
+        with:
+          ref: e14627db10199a40c9c15d50df84cb4f1277cace
+          persist-credentials: false
+
+      - name: Assert source SHA identity and intact lockfile
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$AUDITED_SOURCE_SHA"
+          test -f pubspec.lock
+          echo "A4.2 exact-source verification: $AUDITED_SOURCE_SHA"
+
+      - name: Set up repo-pinned Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.47.9"
+          cache: true
+
+      - name: Verify Flutter toolchain pin
+        run: |
+          flutter --version
+          flutter --version --machine | python3 -c 'import json,sys; assert json.load(sys.stdin)["frameworkVersion"] == "3.47.9"'
+
+      - name: Install locked Flutter dependencies
+        run: |
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.lock
+
+      - name: Analyze unchanged Notes source
+        run: flutter analyze --no-pub
+
+      - name: Run complete Flutter test suite on audited SHA
+        run: flutter test --no-pub
+
+      - name: Record auditable source receipt (no user data)
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p build/a42-evidence
+          printf 'requested_source_sha=%s\ncheckout_source_sha=%s\nworkflow_head_sha=%s\n' \
+            "$AUDITED_SOURCE_SHA" "$(git rev-parse HEAD)" "${{ github.sha }}" > build/a42-evidence/receipt.txt
+          sha256sum pubspec.lock >> build/a42-evidence/receipt.txt
+
+      - name: Upload source receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Notes-A42-Exact-Source-Receipt
+          path: flutter_app/build/a42-evidence/receipt.txt
+          if-no-files-found: warn
+          retention-days: 14
