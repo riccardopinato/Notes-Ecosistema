@@ -371,37 +371,10 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
     if (target == null || !mounted) return;
     switch (target.kind) {
       case StableLinkKind.object:
-        var note = ref
-            .read(workspaceProvider)
-            .notes
-            .where((item) => item.id == target.id)
-            .firstOrNull;
-        if (note == null) {
-          await ref.read(workspaceProvider.notifier).refresh();
-          note = ref
-              .read(workspaceProvider)
-              .notes
-              .where((item) => item.id == target.id)
-              .firstOrNull;
-        }
-        if (!mounted) return;
-        if (note == null || note.isDeleted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-                content: Text('Contenuto collegato non disponibile.')),
-          );
-          return;
-        }
-        if (note.isTask) {
-          setState(() {
-            _plannerTaskId = note!.id;
-            _index = 3;
-          });
-        } else if (note.isVisual) {
-          await _openVisual(note);
-        } else {
-          await _openEditor(note);
-        }
+        await _withLocalRecoveryLease<void>(
+          () => _openStableObjectLeased(target.id),
+          unavailable: () {},
+        );
         break;
       case StableLinkKind.project:
         await _openProjects(initialProjectId: target.id);
@@ -409,6 +382,41 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
       case StableLinkKind.study:
         await _openStudy();
         break;
+    }
+  }
+
+  Future<void> _openStableObjectLeased(String id) async {
+    var note = ref
+        .read(workspaceProvider)
+        .notes
+        .where((item) => item.id == id)
+        .firstOrNull;
+    if (note == null) {
+      await ref.read(workspaceProvider.notifier).refresh();
+      if (!mounted) return;
+      note = ref
+          .read(workspaceProvider)
+          .notes
+          .where((item) => item.id == id)
+          .firstOrNull;
+    }
+    if (!mounted) return;
+    if (note == null || note.isDeleted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('Contenuto collegato non disponibile.')),
+      );
+      return;
+    }
+    if (note.isTask) {
+      setState(() {
+        _plannerTaskId = note!.id;
+        _index = 3;
+      });
+    } else if (note.isVisual) {
+      await _openVisual(note);
+    } else {
+      await _openEditor(note);
     }
   }
 
