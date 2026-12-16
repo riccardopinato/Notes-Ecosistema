@@ -473,10 +473,43 @@ class GitHubSyncStatus {
 }
 
 class GitHubSyncService {
-  GitHubSyncService(this.database);
+  GitHubSyncService(this.database,
+      {GitHubApi Function(GitHubConfig)? createApi})
+      : _createApi = createApi ?? GitHubApi.new;
 
   final LegacyNotesDatabase database;
+  final GitHubApi Function(GitHubConfig) _createApi;
   GitHubSyncStatus status = const GitHubSyncStatus();
+
+  // Quick Sync and the settings screen construct separate service instances.
+  // Admission is synchronous, before any network call or local mutation.
+  static bool _mutationInFlight = false;
+  static Object? _restorePauseOwner;
+
+  static bool tryBeginRestorePause(Object owner) {
+    if (_mutationInFlight || _restorePauseOwner != null) return false;
+    _restorePauseOwner = owner;
+    return true;
+  }
+
+  static void endRestorePause(Object owner) {
+    if (identical(_restorePauseOwner, owner)) _restorePauseOwner = null;
+  }
+
+  Future<T> _mutate<T>(Future<T> Function() operation) async {
+    if (_restorePauseOwner != null) {
+      throw const FormatException('GitHub Sync sospeso durante il ripristino.');
+    }
+    if (_mutationInFlight) {
+      throw const FormatException('GitHub Sync già in corso.');
+    }
+    _mutationInFlight = true;
+    try {
+      return await operation();
+    } finally {
+      _mutationInFlight = false;
+    }
+  }
 
   /// Monotonic local generation; switches are detectable even if a user
   /// reconnects the same repository or rotates its secure token.
@@ -513,9 +546,11 @@ class GitHubSyncService {
     return value;
   }
 
-  Future<void> connect(GitHubConfig value) async {
+  Future<void> connect(GitHubConfig value) => _mutate(() => _connect(value));
+
+  Future<void> _connect(GitHubConfig value) async {
     value.validate();
-    final api = GitHubApi(value);
+    final api = _createApi(value);
     try {
       final private = await api.verify();
       if (!private && !value.allowPublic) {
@@ -544,7 +579,9 @@ class GitHubSyncService {
     );
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect() => _mutate(_disconnect);
+
+  Future<void> _disconnect() async {
     final current = await config();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_ownerKey);
@@ -584,7 +621,9 @@ class GitHubSyncService {
     return true;
   }
 
-  Future<GitHubSyncStatus> run() async {
+  Future<GitHubSyncStatus> run() => _mutate(_run);
+
+  Future<GitHubSyncStatus> _run() async {
     final current = await config();
     if (current == null) {
       throw const FormatException('Collega GitHub.');
@@ -598,7 +637,7 @@ class GitHubSyncService {
       conflicts: status.conflicts,
     );
 
-    final api = GitHubApi(current);
+    final api = _createApi(current);
     try {
       final private = await api.verify(checkHead: false);
       if (!private && !current.allowPublic) {
@@ -792,7 +831,10 @@ class GitHubSyncService {
     }
   }
 
-  Future<void> resolve(String id, String choice) async {
+  Future<void> resolve(String id, String choice) =>
+      _mutate(() => _resolve(id, choice));
+
+  Future<void> _resolve(String id, String choice) async {
     if (!const {'local', 'remote', 'both'}.contains(choice)) {
       throw const FormatException('Scelta conflitto non valida.');
     }
@@ -823,7 +865,7 @@ class GitHubSyncService {
       sha: record.sha,
     );
     await _saveRecords(current, records);
-    await run();
+    await _run();
   }
 
   Future<SyncDocument?> _concurrentLocalEdit({
