@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -53,57 +55,92 @@ class SharedSpacesState {
 
 class SharedSpacesController extends StateNotifier<SharedSpacesState> {
   SharedSpacesController() : super(const SharedSpacesState()) {
-    _initialLoad = load();
+    unawaited(load());
   }
-
-  late final Future<void> _initialLoad;
 
   static const _key = 'shared_spaces_v1';
+  Future<void> _tail = Future<void>.value();
+  String? _verifiedRaw;
+  bool _needsReconciliation = false;
 
-  Future<void> load() async {
-    state = state.copyWith(loading: true, clearError: true);
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_key);
-      if (raw == null || raw.trim().isEmpty) {
-        final identity = SharedSpaces.newIdentity();
-        state = SharedSpacesState(
-          identity: identity,
-          spaces: const [],
-          loading: false,
-        );
-        await _persist();
-        return;
-      }
-      final snapshot = SharedSpacesCodec.decode(raw);
-      state = SharedSpacesState(
-        identity: snapshot.identity,
-        spaces: snapshot.spaces,
-        inviteHistory: snapshot.inviteHistory,
-        loading: false,
-      );
-    } catch (error) {
-      state = SharedSpacesState(
-        identity: SharedSpaces.newIdentity(),
-        spaces: const [],
-        loading: false,
-        error: error,
-      );
-    }
+  Future<T> _serialize<T>(Future<T> Function() operation) {
+    final next = _tail.then((_) => operation());
+    // The caller still receives the failure; it must not poison the queue.
+    _tail = next.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return next;
   }
 
-  Future<void> _persist() async {
-    final identity = state.identity;
-    if (identity == null) return;
-    final raw = SharedSpacesCodec.encode(
-      SharedSpacesSnapshot(
-        identity: identity,
-        spaces: state.spaces,
-        inviteHistory: state.inviteHistory,
-      ),
-    );
+  Future<void> load() => _serialize(() async {
+        state = state.copyWith(loading: true, clearError: true);
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.reload();
+          final raw = prefs.getString(_key);
+          if (raw == null || raw.trim().isEmpty) {
+            await _commit(
+              SharedSpacesState(
+                identity: SharedSpaces.newIdentity(),
+                loading: false,
+              ),
+              exact: true,
+            );
+            return;
+          }
+          final snapshot = SharedSpacesCodec.decode(raw);
+          _verifiedRaw = raw;
+          _needsReconciliation = false;
+          if (mounted) {
+            state = SharedSpacesState(
+              identity: snapshot.identity,
+              spaces: snapshot.spaces,
+              inviteHistory: snapshot.inviteHistory,
+              loading: false,
+            );
+          }
+        } catch (error) {
+          _needsReconciliation = true;
+          if (mounted) state = state.copyWith(loading: false, error: error);
+        }
+      });
+
+  Future<void> _checkReconciliation(SharedPreferences prefs) async {
+    if (!_needsReconciliation) return;
+    await prefs.reload();
+    if (prefs.getString(_key) != _verifiedRaw) {
+      throw StateError('Stato degli spazi condivisi da rileggere.');
+    }
+    _needsReconciliation = false;
+  }
+
+  Future<void> _commit(SharedSpacesState candidate,
+      {bool exact = false}) async {
+    final raw = SharedSpacesCodec.encode(_snapshotOf(candidate));
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_key, raw);
+    // An ordinary edit must not overwrite data after an ambiguous write. An
+    // exact journal replay is allowed to put its checked snapshot back.
+    if (!exact) await _checkReconciliation(prefs);
+    try {
+      if (!await prefs.setString(_key, raw)) {
+        throw StateError('Impossibile salvare gli spazi condivisi.');
+      }
+      // A lookup after setString still reads the optimistically updated cache.
+      await prefs.reload();
+      if (prefs.getString(_key) != raw) {
+        throw StateError('Rilettura degli spazi condivisi non verificabile.');
+      }
+    } catch (error, stack) {
+      _needsReconciliation = true;
+      try {
+        await _checkReconciliation(prefs);
+      } catch (_) {
+        // If even reload fails or the platform differs, publish nothing and
+        // keep ordinary mutations/safety snapshots subject to reconciliation.
+      }
+      Error.throwWithStackTrace(error, stack);
+    }
+    _verifiedRaw = raw;
+    _needsReconciliation = false;
+    if (mounted) state = candidate;
   }
 
   int _clock(SharedSpace? space) {
@@ -141,12 +178,13 @@ class SharedSpacesController extends StateNotifier<SharedSpacesState> {
     spaces.sort(
       (a, b) => b.updatedAt.compareTo(a.updatedAt),
     );
-    state = state.copyWith(spaces: spaces, clearError: true);
-    await _persist();
+    await _commit(state.copyWith(spaces: spaces, clearError: true));
   }
 
-  SharedSpacesSnapshot snapshot() {
-    final identity = state.identity;
+  SharedSpacesSnapshot snapshot() => _snapshotOf(state);
+
+  SharedSpacesSnapshot _snapshotOf(SharedSpacesState value) {
+    final identity = value.identity;
     if (identity == null) {
       throw const FormatException(
         'Profilo collaborazione non ancora disponibile.',
@@ -154,174 +192,178 @@ class SharedSpacesController extends StateNotifier<SharedSpacesState> {
     }
     return SharedSpacesSnapshot(
       identity: identity,
-      spaces: List.unmodifiable(state.spaces),
-      inviteHistory: List.unmodifiable(state.inviteHistory),
+      spaces: List.unmodifiable(value.spaces),
+      inviteHistory: List.unmodifiable(value.inviteHistory),
     );
   }
 
-  Future<void> restoreExact(SharedSpacesSnapshot snapshot) async {
-    // Prevent constructor's initial preferences load from overwriting
-    // a crash-recovery replay that completed later.
-    await _initialLoad;
-    final raw = SharedSpacesCodec.encode(snapshot);
-    final restored = SharedSpacesState(
-      identity: snapshot.identity,
-      spaces: List.unmodifiable(snapshot.spaces),
-      inviteHistory: List.unmodifiable(snapshot.inviteHistory),
-      loading: false,
-    );
-    final prefs = await SharedPreferences.getInstance();
-    // Android's commit can return false, even though SharedPreferences has
-    // already updated its Dart cache. Neither that cache nor the candidate
-    // state may acknowledge this stage to the outer recovery journal.
-    if (!await prefs.setString(_key, raw)) {
-      throw StateError('Impossibile salvare gli spazi condivisi.');
-    }
-    state = restored;
-  }
+  Future<SharedSpacesSnapshot> snapshotAfterWrites() => _serialize(() async {
+        if (state.error != null) {
+          throw StateError('Stato degli spazi condivisi non verificato.');
+        }
+        if (_needsReconciliation) {
+          await _checkReconciliation(await SharedPreferences.getInstance());
+        }
+        return snapshot();
+      });
 
-  Future<void> setIdentityName(String name) async {
-    final current = _identity;
-    final next = current.copyWith(displayName: name.trim());
-    SharedSpaces.validateIdentity(next);
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final spaces = state.spaces.map((space) {
-      final index =
-          space.members.indexWhere((member) => member.id == current.id);
-      if (index < 0) return space;
-      final members = [...space.members];
-      final old = members[index];
-      members[index] = old.copyWith(
-        displayName: next.displayName,
-        updatedAt: now > old.clock ? now : old.clock + 1,
-      );
-      return space.copyWith(members: members);
-    }).toList(growable: false);
-    state = state.copyWith(
-      identity: next,
-      spaces: spaces,
-      clearError: true,
-    );
-    await _persist();
-  }
+  Future<void> restoreExact(SharedSpacesSnapshot snapshot) =>
+      _serialize(() => _commit(
+            SharedSpacesState(
+              identity: snapshot.identity,
+              spaces: List.unmodifiable(snapshot.spaces),
+              inviteHistory: List.unmodifiable(snapshot.inviteHistory),
+              loading: false,
+            ),
+            exact: true,
+          ));
+
+  Future<void> setIdentityName(String name) => _serialize(() async {
+        final current = _identity;
+        final next = current.copyWith(displayName: name.trim());
+        SharedSpaces.validateIdentity(next);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final spaces = state.spaces.map((space) {
+          final index =
+              space.members.indexWhere((member) => member.id == current.id);
+          if (index < 0) return space;
+          final members = [...space.members];
+          final old = members[index];
+          members[index] = old.copyWith(
+            displayName: next.displayName,
+            updatedAt: now > old.clock ? now : old.clock + 1,
+          );
+          return space.copyWith(members: members);
+        }).toList(growable: false);
+        await _commit(state.copyWith(
+          identity: next,
+          spaces: spaces,
+          clearError: true,
+        ));
+      });
 
   Future<void> bindGitHubAccount({
     required String userId,
     required String login,
-  }) async {
-    final current = _identity;
-    final canonicalId = SharedSpaces.githubIdentityId(userId);
-    if (current.id == canonicalId &&
-        current.githubUserId == userId &&
-        current.githubLogin == login) {
-      return;
-    }
-    final snapshot = SharedSpaces.bindGitHubIdentity(
-      SharedSpacesSnapshot(
-        identity: _identity,
-        spaces: state.spaces,
-        inviteHistory: state.inviteHistory,
-      ),
-      userId: userId,
-      login: login,
-    );
-    state = state.copyWith(
-      identity: snapshot.identity,
-      spaces: snapshot.spaces,
-      clearError: true,
-    );
-    await _persist();
-  }
+  }) =>
+      _serialize(() async {
+        final current = _identity;
+        final canonicalId = SharedSpaces.githubIdentityId(userId);
+        if (current.id == canonicalId &&
+            current.githubUserId == userId &&
+            current.githubLogin == login) {
+          return;
+        }
+        final snapshot = SharedSpaces.bindGitHubIdentity(
+          SharedSpacesSnapshot(
+            identity: _identity,
+            spaces: state.spaces,
+            inviteHistory: state.inviteHistory,
+          ),
+          userId: userId,
+          login: login,
+        );
+        await _commit(state.copyWith(
+          identity: snapshot.identity,
+          spaces: snapshot.spaces,
+          clearError: true,
+        ));
+      });
 
   Future<String> createSpace(
     String name, {
     String description = '',
-  }) async {
-    if (state.spaces.length >= SharedSpaces.maxSpaces) {
-      throw const FormatException(
-        'Puoi creare fino a 30 Shared Spaces.',
-      );
-    }
-    final space = SharedSpaces.create(
-      owner: _identity,
-      name: name,
-      description: description,
-    );
-    state = state.copyWith(
-      spaces: [space, ...state.spaces],
-      clearError: true,
-    );
-    await _persist();
-    return space.id;
-  }
+  }) =>
+      _serialize(() async {
+        if (state.spaces.length >= SharedSpaces.maxSpaces) {
+          throw const FormatException(
+            'Puoi creare fino a 30 Shared Spaces.',
+          );
+        }
+        final space = SharedSpaces.create(
+          owner: _identity,
+          name: name,
+          description: description,
+        );
+        await _commit(state.copyWith(
+          spaces: [space, ...state.spaces],
+          clearError: true,
+        ));
+        return space.id;
+      });
 
   Future<void> updateDetails(
     String spaceId, {
     required String name,
     required String description,
-  }) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.rename(
-      current,
-      _identity,
-      name: name,
-      description: description,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  }) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.rename(
+          current,
+          _identity,
+          name: name,
+          description: description,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
-  Future<void> linkContent(String spaceId, String contentId) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.linkContent(
-      current,
-      _identity.id,
-      contentId,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  Future<void> linkContent(String spaceId, String contentId) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.linkContent(
+          current,
+          _identity.id,
+          contentId,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
-  Future<void> unlinkContent(String spaceId, String contentId) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.unlinkContent(
-      current,
-      _identity.id,
-      contentId,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  Future<void> unlinkContent(String spaceId, String contentId) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.unlinkContent(
+          current,
+          _identity.id,
+          contentId,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
   Future<void> setMemberRole(
     String spaceId,
     String memberId,
     SharedRole role,
-  ) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.updateMember(
-      current,
-      _identity,
-      memberId,
-      role: role,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  ) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.updateMember(
+          current,
+          _identity,
+          memberId,
+          role: role,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
   Future<void> removeMember(
     String spaceId,
     String memberId,
-  ) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.removeMember(
-      current,
-      _identity,
-      memberId,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  ) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.removeMember(
+          current,
+          _identity,
+          memberId,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
   String createInvite(
     String spaceId, {
@@ -339,185 +381,177 @@ class SharedSpacesController extends StateNotifier<SharedSpacesState> {
   Future<String> createPersistentInvite(
     String spaceId, {
     SharedRole role = SharedRole.editor,
-  }) async {
-    final current = _space(spaceId);
-    final at = _clock(current);
-    final invite = SharedSpaces.invite(
-      current,
-      _identity,
-      role: role,
-      now: at,
-    );
-    final code = invite.encode();
-    final record = SharedInviteRecord(
-      id: const Uuid().v4(),
-      spaceId: current.id,
-      spaceName: current.name,
-      role: role,
-      code: code,
-      issuedAt: invite.issuedAt,
-      expiresAt: invite.expiresAt,
-    );
-    SharedSpaces.validateInviteRecord(record);
-    final history = [record, ...state.inviteHistory]
-      ..sort((a, b) => b.issuedAt.compareTo(a.issuedAt));
-    state = state.copyWith(
-      inviteHistory: history.take(SharedSpaces.maxInviteHistory).toList(),
-      clearError: true,
-    );
-    await _persist();
-    return code;
-  }
+  }) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final at = _clock(current);
+        final invite = SharedSpaces.invite(
+          current,
+          _identity,
+          role: role,
+          now: at,
+        );
+        final code = invite.encode();
+        final record = SharedInviteRecord(
+          id: const Uuid().v4(),
+          spaceId: current.id,
+          spaceName: current.name,
+          role: role,
+          code: code,
+          issuedAt: invite.issuedAt,
+          expiresAt: invite.expiresAt,
+        );
+        SharedSpaces.validateInviteRecord(record);
+        final history = [record, ...state.inviteHistory]
+          ..sort((a, b) => b.issuedAt.compareTo(a.issuedAt));
+        await _commit(state.copyWith(
+          inviteHistory: history.take(SharedSpaces.maxInviteHistory).toList(),
+          clearError: true,
+        ));
+        return code;
+      });
 
-  Future<void> clearExpiredInvites({int? now}) async {
-    final clock = now ?? DateTime.now().millisecondsSinceEpoch;
-    final next = state.inviteHistory
-        .where((invite) => !invite.isExpiredAt(clock))
-        .toList(growable: false);
-    if (next.length == state.inviteHistory.length) return;
-    state = state.copyWith(inviteHistory: next, clearError: true);
-    await _persist();
-  }
+  Future<void> clearExpiredInvites({int? now}) => _serialize(() async {
+        final clock = now ?? DateTime.now().millisecondsSinceEpoch;
+        final next = state.inviteHistory
+            .where((invite) => !invite.isExpiredAt(clock))
+            .toList(growable: false);
+        if (next.length == state.inviteHistory.length) return;
+        await _commit(state.copyWith(inviteHistory: next, clearError: true));
+      });
 
   Future<void> addComment(
     String spaceId, {
     required String body,
     String? subjectId,
-  }) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.addComment(
-      current,
-      _identity,
-      body: body,
-      subjectId: subjectId,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  }) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.addComment(
+          current,
+          _identity,
+          body: body,
+          subjectId: subjectId,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
   Future<void> editComment(
     String spaceId,
     String commentId, {
     required String body,
-  }) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.editComment(
-      current,
-      _identity,
-      commentId,
-      body: body,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
+  }) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.editComment(
+          current,
+          _identity,
+          commentId,
+          body: body,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
   Future<void> removeComment(
     String spaceId,
     String commentId,
-  ) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.removeComment(
-      current,
-      _identity,
-      commentId,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
-
-  Future<void> leaveSpace(String spaceId) async {
-    final current = _space(spaceId);
-    final next = SharedSpaces.leave(
-      current,
-      _identity,
-      now: _clock(current),
-    );
-    await _replace(next);
-  }
-
-  Future<String> joinInvite(String code) async {
-    final invite = SharedSpaceInvite.decode(code);
-    final existing = state.byId(invite.spaceId);
-    final joined = SharedSpaces.joinInvite(
-      invite,
-      _identity,
-      existing: existing,
-      now: _clock(existing),
-    );
-    await _replace(joined);
-    return joined.id;
-  }
-
-  Future<void> mergeRemoteSpace(SharedSpace remote) async {
-    SharedSpaces.validateSpace(remote);
-    final current = state.byId(remote.id);
-    final identity = _identity;
-
-    if (current == null) {
-      if (!remote.canRead(identity.id)) {
-        throw const FormatException(
-          'Importa prima l’invito per accedere a questo spazio.',
+  ) =>
+      _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.removeComment(
+          current,
+          _identity,
+          commentId,
+          now: _clock(current),
         );
-      }
-      await _replace(remote);
-      return;
-    }
+        await _replace(next);
+      });
 
-    if (!current.canRead(identity.id) && !remote.canRead(identity.id)) {
-      throw const FormatException(
-        'Il tuo profilo non appartiene a questo spazio.',
-      );
-    }
-    final merged = SharedSpaces.merge(current, remote);
-    await _replace(merged);
-  }
+  Future<void> leaveSpace(String spaceId) => _serialize(() async {
+        final current = _space(spaceId);
+        final next = SharedSpaces.leave(
+          current,
+          _identity,
+          now: _clock(current),
+        );
+        await _replace(next);
+      });
 
-  Future<void> applyLiveSync(List<SharedSpace> spaces) async {
-    if (spaces.length > SharedSpaces.maxSpaces) {
-      throw const FormatException('Troppi Shared Spaces sincronizzati.');
-    }
-    final ids = <String>{};
-    for (final space in spaces) {
-      SharedSpaces.validateSpace(space);
-      if (!ids.add(space.id)) {
-        throw const FormatException('Shared Space duplicato nel sync.');
-      }
-    }
-    final ordered = [...spaces]
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    final identity = _identity;
-    final currentRaw = SharedSpacesCodec.encode(
-      SharedSpacesSnapshot(
-        identity: identity,
-        spaces: state.spaces,
-      ),
-    );
-    final nextRaw = SharedSpacesCodec.encode(
-      SharedSpacesSnapshot(
-        identity: identity,
-        spaces: ordered,
-      ),
-    );
-    if (currentRaw == nextRaw) {
-      if (state.error != null) {
-        state = state.copyWith(clearError: true);
-      }
-      return;
-    }
-    state = state.copyWith(
-      spaces: ordered,
-      clearError: true,
-    );
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_key, nextRaw);
-  }
+  Future<String> joinInvite(String code) => _serialize(() async {
+        final invite = SharedSpaceInvite.decode(code);
+        final existing = state.byId(invite.spaceId);
+        final joined = SharedSpaces.joinInvite(
+          invite,
+          _identity,
+          existing: existing,
+          now: _clock(existing),
+        );
+        await _replace(joined);
+        return joined.id;
+      });
 
-  Future<void> forgetSpace(String spaceId) async {
-    _space(spaceId);
-    final spaces = state.spaces.where((space) => space.id != spaceId).toList();
-    state = state.copyWith(spaces: spaces, clearError: true);
-    await _persist();
-  }
+  Future<void> mergeRemoteSpace(SharedSpace remote) => _serialize(() async {
+        SharedSpaces.validateSpace(remote);
+        final current = state.byId(remote.id);
+        final identity = _identity;
+
+        if (current == null) {
+          if (!remote.canRead(identity.id)) {
+            throw const FormatException(
+              'Importa prima l’invito per accedere a questo spazio.',
+            );
+          }
+          await _replace(remote);
+          return;
+        }
+
+        if (!current.canRead(identity.id) && !remote.canRead(identity.id)) {
+          throw const FormatException(
+            'Il tuo profilo non appartiene a questo spazio.',
+          );
+        }
+        final merged = SharedSpaces.merge(current, remote);
+        await _replace(merged);
+      });
+
+  Future<void> applyLiveSync(List<SharedSpace> spaces) => _serialize(() async {
+        if (spaces.length > SharedSpaces.maxSpaces) {
+          throw const FormatException('Troppi Shared Spaces sincronizzati.');
+        }
+        final ids = <String>{};
+        for (final space in spaces) {
+          SharedSpaces.validateSpace(space);
+          if (!ids.add(space.id)) {
+            throw const FormatException('Shared Space duplicato nel sync.');
+          }
+        }
+        final ordered = [...spaces]
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+        final identity = _identity;
+        final currentRaw = SharedSpacesCodec.encode(
+          SharedSpacesSnapshot(
+            identity: identity,
+            spaces: state.spaces,
+          ),
+        );
+        final nextRaw = SharedSpacesCodec.encode(
+          SharedSpacesSnapshot(
+            identity: identity,
+            spaces: ordered,
+          ),
+        );
+        if (currentRaw == nextRaw) return;
+        await _commit(state.copyWith(spaces: ordered, clearError: true));
+      });
+
+  Future<void> forgetSpace(String spaceId) => _serialize(() async {
+        _space(spaceId);
+        final spaces =
+            state.spaces.where((space) => space.id != spaceId).toList();
+        await _commit(state.copyWith(spaces: spaces, clearError: true));
+      });
 }
 
 final sharedSpacesProvider =

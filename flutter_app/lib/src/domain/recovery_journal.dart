@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -208,6 +209,32 @@ class RecoveryJournal {
   /// Retry a failed durability barrier without replaying completed data.
   Future<void> settleCompletionBarrier() async {
     await hasUnsettled;
+  }
+}
+
+/// In-memory ownership across widget recreation, not a second journal. The
+/// app scope owns this gate; a replacement shell waits without taking a sync
+/// lease, then may retry the same durable journal while sync remains paused.
+class RecoveryExecutionGate {
+  final Object syncPauseOwner = Object();
+  Object? _operationOwner;
+  Completer<void>? _active;
+
+  bool tryBegin(Object owner) {
+    if (_active != null) return false;
+    _operationOwner = owner;
+    _active = Completer<void>();
+    return true;
+  }
+
+  Future<void> get idle => _active?.future ?? Future<void>.value();
+
+  void end(Object owner) {
+    if (!identical(owner, _operationOwner)) return;
+    final active = _active;
+    _active = null;
+    _operationOwner = null;
+    active?.complete();
   }
 }
 

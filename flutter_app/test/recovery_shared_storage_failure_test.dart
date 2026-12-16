@@ -131,6 +131,7 @@ void main() {
   late int rejectWrites;
   late int writeAttempts;
   late bool throwWrite;
+  late bool acknowledgeWithoutWriting;
   Completer<void>? writeEntered;
   Completer<void>? permitWrite;
 
@@ -185,6 +186,7 @@ void main() {
     rejectWrites = 0;
     writeAttempts = 0;
     throwWrite = false;
+    acknowledgeWithoutWriting = false;
     writeEntered = null;
     permitWrite = null;
     home = await Directory.systemTemp.createTemp('notes_synthetic_shared_');
@@ -209,16 +211,20 @@ void main() {
       if (throwWrite) {
         throw PlatformException(code: 'SYNTHETIC_IO_FAILURE');
       }
-      writeEntered?.complete();
-      await permitWrite?.future;
+      if (writeEntered?.isCompleted == false) {
+        writeEntered!.complete();
+        await permitWrite?.future;
+      }
       if (rejectWrites > 0) {
         rejectWrites--;
         return false;
       }
-      await platformPrefs.writeAsString(
-        call.arguments['value'] as String,
-        flush: true,
-      );
+      if (!acknowledgeWithoutWriting) {
+        await platformPrefs.writeAsString(
+          call.arguments['value'] as String,
+          flush: true,
+        );
+      }
       return true;
     });
     assets = await AttachmentStore.open();
@@ -237,19 +243,19 @@ void main() {
   });
 
   test(
-    'a rejected Shared Spaces write must not publish the candidate',
+    'a rejected Shared Spaces write reloads the actual values, not the failed cache',
     () async {
       rejectWrites = 1;
       await expectLater(
         controller.restoreExact(candidate.shared),
         throwsA(isA<StateError>()),
       );
-      // The dependency updates its Dart cache even before the platform returns
-      // false. Neither the cache nor candidate memory state proves persistence.
+      // The Dart setter updated the cache before the failed platform write.
+      // A raw read from the cache must now agree with the backend again.
       final prefs = await SharedPreferences.getInstance();
       expect(
         prefs.getString('shared_spaces_v1'),
-        SharedSpacesCodec.encode(candidate.shared),
+        SharedSpacesCodec.encode(original.shared),
       );
       await checkState(original);
       expect(writeAttempts, 1);
@@ -374,4 +380,72 @@ void main() {
       expect(writeAttempts, 4);
     },
   );
+
+  test('positive acknowledgement without matching readback fails closed',
+      () async {
+    acknowledgeWithoutWriting = true;
+    await expectLater(
+      controller.restoreExact(candidate.shared),
+      throwsA(isA<StateError>()),
+    );
+    expect(writeAttempts, 1);
+    expect(
+        (await SharedPreferences.getInstance()).getString('shared_spaces_v1'),
+        SharedSpacesCodec.encode(original.shared));
+    await checkState(original);
+  });
+
+  test(
+      'concurrent edit waits for exact restore and applies to restored identity',
+      () async {
+    writeEntered = Completer<void>();
+    permitWrite = Completer<void>();
+    final restoring = controller.restoreExact(candidate.shared);
+    await writeEntered!.future;
+    final editing = controller.setIdentityName('After restore');
+    try {
+      await Future<void>.delayed(Duration.zero);
+      expect(writeAttempts, 1,
+          reason: 'second write must not enter the platform');
+      expect(controller.snapshot().identity.id, original.shared.identity.id);
+    } finally {
+      permitWrite!.complete();
+      await Future.wait([restoring, editing]);
+    }
+    final persisted =
+        SharedSpacesCodec.decode(await platformPrefs.readAsString());
+    expect(persisted.identity.id, candidate.shared.identity.id);
+    expect(persisted.identity.displayName, 'After restore');
+    expect(persisted.inviteHistory.single.id,
+        candidate.shared.inviteHistory.single.id);
+    expect(
+        persisted.spaces.single.roleFor('candidate-editor'), SharedRole.editor);
+    expect(SharedSpacesCodec.encode(controller.snapshot()),
+        SharedSpacesCodec.encode(persisted));
+  });
+
+  test('Shared Live Sync preserves persisted invitation history after restart',
+      () async {
+    final before = controller.snapshot();
+    final changedSpace = before.spaces.single.copyWith(
+      description: 'Synthetic incoming description',
+      descriptionUpdatedAt: 50,
+    );
+    await controller.applyLiveSync([changedSpace]);
+    expect(controller.snapshot().inviteHistory.single.id,
+        before.inviteHistory.single.id);
+    // Reopen from the platform; do not rely on controller memory or Dart cache.
+    controller.dispose();
+    SharedPreferences.resetStatic();
+    controller = SharedSpacesController();
+    await controller.load();
+    final reopened = controller.snapshot();
+    expect(
+        reopened.spaces.single.description, 'Synthetic incoming description');
+    expect(reopened.inviteHistory.single.id, before.inviteHistory.single.id);
+    expect(
+        reopened.inviteHistory.single.code, before.inviteHistory.single.code);
+    expect(
+        reopened.spaces.single.roleFor('original-editor'), SharedRole.editor);
+  });
 }

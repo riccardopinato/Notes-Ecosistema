@@ -140,6 +140,16 @@ class _NotesEcosistemaAppState extends ConsumerState<NotesEcosistemaApp> {
       );
 }
 
+// Owned by the application ProviderScope, not a possibly replaced shell.
+final _workspaceRecoveryProvider = Provider<_WorkspaceRecoveryState>(
+  (ref) => _WorkspaceRecoveryState(),
+);
+
+class _WorkspaceRecoveryState {
+  final operations = RecoveryExecutionGate();
+  SharedLiveSyncController? sharedPause;
+}
+
 class WorkspaceShell extends ConsumerStatefulWidget {
   const WorkspaceShell({
     required this.dark,
@@ -177,7 +187,8 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   bool _bridgesInitialized = false;
   String? _recoveryGateError;
   RecoveryJournal? _recoveryJournal;
-  SharedLiveSyncController? _heldRecoveryPause;
+  late final _WorkspaceRecoveryState _workspaceRecovery;
+  final Object _recoveryOperationOwner = Object();
 
   static const _semanticSearchPreference = 'semantic_search_enabled';
 
@@ -194,6 +205,7 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _workspaceRecovery = ref.read(_workspaceRecoveryProvider);
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
       setState(() {
@@ -226,39 +238,56 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   }
 
   Future<void> _acquireRecoveryPause() async {
-    if (_heldRecoveryPause != null) return;
+    if (_workspaceRecovery.sharedPause != null) return;
     final sync = ref.read(sharedLiveSyncProvider.notifier);
-    if (!sync.tryBeginRestorePause()) {
-      throw const FormatException(
-        'Sincronizzazione in corso: riprova dopo la conclusione.',
-      );
+    const busy = FormatException(
+      'Sincronizzazione in corso: riprova dopo la conclusione.',
+    );
+    // Refuse the restore rather than wait with one of two independent sync
+    // engines already paused. Both admissions happen before the first await.
+    if (!GitHubSyncService.tryBeginRestorePause(
+        _workspaceRecovery.operations.syncPauseOwner)) {
+      throw busy;
     }
+    var sharedHeld = false;
     try {
+      sharedHeld = sync.tryBeginRestorePause();
+      if (!sharedHeld) throw busy;
       // A native background worker is independent of Flutter's pause gate.
       if (!kIsWeb && Platform.isAndroid) {
         await SharedBackgroundBridge.setEnabled(false);
       }
-      _heldRecoveryPause = sync;
+      _workspaceRecovery.sharedPause = sync;
     } catch (_) {
-      sync.endRestorePause();
+      try {
+        if (sharedHeld) sync.endRestorePause();
+      } finally {
+        GitHubSyncService.endRestorePause(
+            _workspaceRecovery.operations.syncPauseOwner);
+      }
       rethrow;
     }
   }
 
   Future<void> _releaseRecoveryPause() async {
-    final sync = _heldRecoveryPause;
+    final sync = _workspaceRecovery.sharedPause;
     if (sync == null) return;
-    _heldRecoveryPause = null;
-    sync.endRestorePause();
-    if (!kIsWeb && Platform.isAndroid) {
-      // Restore background scheduling only AFTER journal completion.
-      try {
-        await SharedBackgroundBridge.setEnabled(
-          ref.read(sharedLiveSyncProvider).enabled,
-        );
-      } catch (_) {
-        // An unavailable scheduler must not invalidate completed local data.
+    _workspaceRecovery.sharedPause = null;
+    try {
+      sync.endRestorePause();
+      if (!kIsWeb && Platform.isAndroid && mounted) {
+        // Restore background scheduling only AFTER journal completion.
+        try {
+          await SharedBackgroundBridge.setEnabled(
+            ref.read(sharedLiveSyncProvider).enabled,
+          );
+        } catch (_) {
+          // An unavailable scheduler must not invalidate completed local data.
+        }
       }
+    } finally {
+      GitHubSyncService.endRestorePause(
+          _workspaceRecovery.operations.syncPauseOwner);
     }
   }
 
@@ -276,7 +305,14 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   Future<void> _openRecoveryGate() async {
     if (_recoveryGateBusy || !mounted) return;
     _recoveryGateBusy = true;
+    final operations = _workspaceRecovery.operations;
+    var entered = false;
     try {
+      while (!operations.tryBegin(_recoveryOperationOwner)) {
+        await operations.idle;
+        if (!mounted) return;
+      }
+      entered = true;
       if (kIsWeb) {
         // Web has no private native file journal; keep browsing available but
         // refuse destructive multi-store restore in this target.
@@ -299,8 +335,8 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
           },
         );
       }
-      if (!mounted) return;
       await _releaseRecoveryPause();
+      if (!mounted) return;
       setState(() {
         _recoveryGateOpen = true;
         _recoveryGateError = null;
@@ -315,6 +351,7 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
             'Conserva il backup esterno. Nessuna altra scrittura è consentita.';
       });
     } finally {
+      if (entered) operations.end(_recoveryOperationOwner);
       _recoveryGateBusy = false;
     }
   }
@@ -2521,7 +2558,8 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
         await ref.read(importProvenanceStoreProvider).exportBackup();
     final automations =
         await ref.read(workflowAutomationStoreProvider).exportBackup();
-    final shared = ref.read(sharedSpacesProvider.notifier).snapshot();
+    final shared =
+        await ref.read(sharedSpacesProvider.notifier).snapshotAfterWrites();
     final store = await AttachmentStore.open();
 
     final bytes = await DisasterRecoveryBundle.encode(
@@ -2658,6 +2696,8 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
     }
     if (!_recoveryGateOpen || _restoreBusy) return;
     _restoreBusy = true;
+    final operations = _workspaceRecovery.operations;
+    var entered = false;
     try {
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: false,
@@ -2706,12 +2746,23 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
           ],
         ),
       );
-      if (confirmed != true) return;
+      if (confirmed != true || !mounted) return;
+      if (!operations.tryBegin(_recoveryOperationOwner)) {
+        throw const FormatException('Un ripristino è già in corso.');
+      }
+      entered = true;
 
       // Refuse destructive restore while Shared Live Sync is writing.
       // The pause prevents foreground, delayed and periodic sync from starting
       // while the external safety ZIP is being saved, checked and restored.
       await _acquireRecoveryPause();
+      if (!mounted) return;
+      // Freeze interactive editors before taking the pre-restore snapshot,
+      // including while the external copy is saved and independently read.
+      setState(() {
+        _recoveryGateOpen = false;
+        _recoveryGateError = null;
+      });
 
       // Cross-store restores are NOT one atomic transaction. Require a
       // recoverable copy of the current state before touching any store.
@@ -2764,14 +2815,7 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
         generated: safetyBytes,
         readBack: externalCopy.files.single.bytes,
       );
-      // Hide all interactive app surfaces while the multi-store transaction
-      // runs. The existing picker/confirmation dialogs have already closed.
       if (!mounted) return;
-      setState(() {
-        _recoveryGateOpen = false;
-        _recoveryGateError = null;
-      });
-
       final journal = _recoveryJournal ?? await RecoveryJournal.open();
       _recoveryJournal = journal;
       // The externally verified bytes are additionally persisted in an
@@ -2809,25 +2853,30 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
         ),
       );
     } finally {
-      var pending = false;
       try {
-        pending =
-            _recoveryJournal != null && await _recoveryJournal!.hasUnsettled;
-      } catch (_) {
-        // A failed durability check is unresolved recovery, not success.
-        // Keep the sync pause and always expose the retry affordance.
-        pending = true;
-      }
-      if (!pending) await _releaseRecoveryPause();
-      _restoreBusy = false;
-      if (mounted) {
-        setState(() {
-          _recoveryGateOpen = !pending;
-          _recoveryGateError = pending
-              ? 'Ripristino interrotto. È necessario completare il recupero '
-                  'prima di usare Notes.'
-              : null;
-        });
+        if (entered) {
+          var pending = false;
+          try {
+            pending = _recoveryJournal != null &&
+                await _recoveryJournal!.hasUnsettled;
+          } catch (_) {
+            // A failed durability check is unresolved recovery, not success.
+            pending = true;
+          }
+          if (!pending) await _releaseRecoveryPause();
+          if (mounted) {
+            setState(() {
+              _recoveryGateOpen = !pending;
+              _recoveryGateError = pending
+                  ? 'Ripristino interrotto. È necessario completare il recupero '
+                      'prima di usare Notes.'
+                  : null;
+            });
+          }
+        }
+      } finally {
+        if (entered) operations.end(_recoveryOperationOwner);
+        _restoreBusy = false;
       }
     }
   }
