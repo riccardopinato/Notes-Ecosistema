@@ -163,14 +163,21 @@ class SharedSpacesController extends StateNotifier<SharedSpacesState> {
     // Prevent constructor's initial preferences load from overwriting
     // a crash-recovery replay that completed later.
     await _initialLoad;
-    SharedSpacesCodec.encode(snapshot);
-    state = SharedSpacesState(
+    final raw = SharedSpacesCodec.encode(snapshot);
+    final restored = SharedSpacesState(
       identity: snapshot.identity,
       spaces: List.unmodifiable(snapshot.spaces),
       inviteHistory: List.unmodifiable(snapshot.inviteHistory),
       loading: false,
     );
-    await _persist();
+    final prefs = await SharedPreferences.getInstance();
+    // Android's commit can return false, even though SharedPreferences has
+    // already updated its Dart cache. Neither that cache nor the candidate
+    // state may acknowledge this stage to the outer recovery journal.
+    if (!await prefs.setString(_key, raw)) {
+      throw StateError('Impossibile salvare gli spazi condivisi.');
+    }
+    state = restored;
   }
 
   Future<void> setIdentityName(String name) async {
