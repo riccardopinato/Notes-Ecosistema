@@ -451,7 +451,30 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
     );
   }
 
-  Future<void> _handleReminderAction(ReminderAction action) async {
+  // Take the app-scoped lease before any await. The existing recovery
+  // gate refuses a restore while an admitted local write is in flight.
+  Future<T> _withLocalRecoveryLease<T>(
+    Future<T> Function() action, {
+    required T Function() unavailable,
+  }) async {
+    if (!mounted || !_recoveryGateOpen || _restoreBusy) return unavailable();
+    return _workspaceRecovery.operations.runLocal(
+      action,
+      unavailable: unavailable,
+    );
+  }
+
+  Never _localRecoveryBusy() => throw const FormatException(
+    'Workspace occupato: riprova dopo la conclusione.',
+  );
+
+  Future<void> _handleReminderAction(ReminderAction action) =>
+      _withLocalRecoveryLease<void>(
+        () => _applyReminderAction(action),
+        unavailable: () {},
+      );
+
+  Future<void> _applyReminderAction(ReminderAction action) async {
     // Native callbacks may arrive while a cross-store restore is suspended.
     if (!_recoveryGateOpen || _restoreBusy) return;
     if (!mounted) return;
@@ -537,7 +560,13 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
     }
   }
 
-  Future<void> _handleIncomingCapture(IncomingCapture capture) async {
+  Future<void> _handleIncomingCapture(IncomingCapture capture) =>
+      _withLocalRecoveryLease<void>(
+        () => _handleIncomingCaptureLeased(capture),
+        unavailable: () {},
+      );
+
+  Future<void> _handleIncomingCaptureLeased(IncomingCapture capture) async {
     // Native callbacks may arrive while a cross-store restore is suspended.
     if (!_recoveryGateOpen || _restoreBusy) return;
     if (!mounted) return;
@@ -575,6 +604,7 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
       }
 
       final now = DateTime.now().millisecondsSinceEpoch;
+      if (!mounted) return;
       await _openEditor(
         Note(
           id: const Uuid().v4(),
@@ -602,7 +632,16 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
 
   /// First increment of the source-backed Smart Inbox writer flow.
   /// Proposals are edits to the existing editor draft, not background writes.
-  Future<void> _openSmartInboxTagDraft(Note source, List<String> tags) async {
+  Future<void> _openSmartInboxTagDraft(Note source, List<String> tags) =>
+      _withLocalRecoveryLease<void>(
+        () => _openSmartInboxTagDraftLeased(source, tags),
+        unavailable: () {},
+      );
+
+  Future<void> _openSmartInboxTagDraftLeased(
+    Note source,
+    List<String> tags,
+  ) async {
     if (tags.isEmpty) return;
     final state = ref.read(workspaceProvider);
     final matches = state.notes.where((note) => note.id == source.id).toList();
@@ -658,7 +697,16 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
 
   /// Explicit source-backed link to the existing project_items store.
   /// Fails closed on shared roles, account switches and stale source/target.
-  Future<String> _linkSmartInboxProject(Note source, String projectId) async {
+  Future<String> _linkSmartInboxProject(Note source, String projectId) =>
+      _withLocalRecoveryLease<String>(
+        () => _linkSmartInboxProjectLeased(source, projectId),
+        unavailable: _localRecoveryBusy,
+      );
+
+  Future<String> _linkSmartInboxProjectLeased(
+    Note source,
+    String projectId,
+  ) async {
     if (_smartInboxProjectSaving || _restoreBusy || !_recoveryGateOpen) {
       throw const FormatException('Operazione Smart Inbox non disponibile.');
     }
@@ -790,7 +838,13 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
     }
   }
 
-  Future<void> _undoSmartInboxProjectLink(String receiptId) async {
+  Future<void> _undoSmartInboxProjectLink(String receiptId) =>
+      _withLocalRecoveryLease<void>(
+        () => _undoSmartInboxProjectLinkLeased(receiptId),
+        unavailable: _localRecoveryBusy,
+      );
+
+  Future<void> _undoSmartInboxProjectLinkLeased(String receiptId) async {
     final receipt = _smartInboxProjectUndo[receiptId];
     if (receipt == null) {
       throw const FormatException('Annullamento non più disponibile.');
@@ -836,7 +890,17 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   /// Source-verified private-only canonical Task writer. No implicit
   /// background action: the Home preview requires an explicit confirmation.
   Future<String> _createSmartInboxChecklistTask(
-      Note source, List<String> selected) async {
+    Note source,
+    List<String> selected,
+  ) => _withLocalRecoveryLease<String>(
+    () => _createSmartInboxChecklistTaskLeased(source, selected),
+    unavailable: _localRecoveryBusy,
+  );
+
+  Future<String> _createSmartInboxChecklistTaskLeased(
+    Note source,
+    List<String> selected,
+  ) async {
     if (_smartInboxTaskSaving) {
       throw const FormatException('Attività già in fase di creazione.');
     }
@@ -901,7 +965,13 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   }
 
   /// Explicit, bounded Undo: soft-trash the unmodified derived task only.
-  Future<void> _undoSmartInboxChecklistTask(String id) async {
+  Future<void> _undoSmartInboxChecklistTask(String id) =>
+      _withLocalRecoveryLease<void>(
+        () => _undoSmartInboxChecklistTaskLeased(id),
+        unavailable: _localRecoveryBusy,
+      );
+
+  Future<void> _undoSmartInboxChecklistTaskLeased(String id) async {
     final receipt = _smartInboxTaskUndo.remove(id);
     if (receipt == null) {
       throw const FormatException('Annullamento non più disponibile.');
@@ -2748,7 +2818,9 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
       );
       if (confirmed != true || !mounted) return;
       if (!operations.tryBegin(_recoveryOperationOwner)) {
-        throw const FormatException('Un ripristino è già in corso.');
+        throw const FormatException(
+          'Operazione locale in corso: riprova dopo la conclusione.',
+        );
       }
       entered = true;
 

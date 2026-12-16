@@ -219,12 +219,34 @@ class RecoveryExecutionGate {
   final Object syncPauseOwner = Object();
   Object? _operationOwner;
   Completer<void>? _active;
+  int _localCount = 0;
 
   bool tryBegin(Object owner) {
     if (_active != null) return false;
     _operationOwner = owner;
     _active = Completer<void>();
     return true;
+  }
+
+  /// Hold recovery out through every await in an admitted callback. Local
+  /// callbacks keep their existing concurrency and are never queued here.
+  Future<T> runLocal<T>(
+    Future<T> Function() action, {
+    required T Function() unavailable,
+  }) async {
+    if (_operationOwner != null) return unavailable();
+    _active ??= Completer<void>();
+    _localCount++;
+    try {
+      return await action();
+    } finally {
+      _localCount--;
+      if (_localCount == 0) {
+        final active = _active;
+        _active = null;
+        active?.complete();
+      }
+    }
   }
 
   Future<void> get idle => _active?.future ?? Future<void>.value();
