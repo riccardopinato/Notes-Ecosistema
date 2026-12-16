@@ -403,8 +403,7 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
     if (!mounted) return;
     if (note == null || note.isDeleted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text('Contenuto collegato non disponibile.')),
+        const SnackBar(content: Text('Contenuto collegato non disponibile.')),
       );
       return;
     }
@@ -473,8 +472,8 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   }
 
   Never _localRecoveryBusy() => throw const FormatException(
-    'Workspace occupato: riprova dopo la conclusione.',
-  );
+        'Workspace occupato: riprova dopo la conclusione.',
+      );
 
   Future<void> _handleReminderAction(ReminderAction action) =>
       _withLocalRecoveryLease<void>(
@@ -900,10 +899,11 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
   Future<String> _createSmartInboxChecklistTask(
     Note source,
     List<String> selected,
-  ) => _withLocalRecoveryLease<String>(
-    () => _createSmartInboxChecklistTaskLeased(source, selected),
-    unavailable: _localRecoveryBusy,
-  );
+  ) =>
+      _withLocalRecoveryLease<String>(
+        () => _createSmartInboxChecklistTaskLeased(source, selected),
+        unavailable: _localRecoveryBusy,
+      );
 
   Future<String> _createSmartInboxChecklistTaskLeased(
     Note source,
