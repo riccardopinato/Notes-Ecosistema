@@ -1644,11 +1644,19 @@ class _WorkspaceShellState extends ConsumerState<WorkspaceShell>
           )
           .join('\n');
       if (reminderSignature != _reminderSignature) {
-        _reminderSignature = reminderSignature;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            ReminderBridge.sync(personalNotes).catchError((_) {});
-          }
+          if (!mounted || !_recoveryGateOpen) return;
+          // The frame may have been queued before a recovery lease began.
+          // Stamp the signature only after admission to avoid suppressing
+          // the reconciliation of the restored task set.
+          _workspaceRecovery.operations.runLocal<void>(
+            () async {
+              if (_reminderSignature == reminderSignature) return;
+              _reminderSignature = reminderSignature;
+              await ReminderBridge.sync(personalNotes).catchError((_) {});
+            },
+            unavailable: () {},
+          );
         });
       }
     }
